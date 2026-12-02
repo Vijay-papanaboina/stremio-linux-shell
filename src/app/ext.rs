@@ -9,6 +9,7 @@ use gtk::subclass::prelude::*;
 pub trait ASHPDExt {
     fn window_identifier(&self) -> impl Future<Output = Option<WindowIdentifier>> + 'static;
     fn choose_file(&self, filter: FileFilter) -> impl Future<Output = Option<PathBuf>> + 'static;
+    fn choose_directory(&self) -> impl Future<Output = Option<PathBuf>> + 'static;
 }
 
 impl<T> ASHPDExt for T
@@ -44,6 +45,27 @@ where
                     .first()
                     .and_then(|uri| File::for_uri(uri.as_str()).path())
             })
+        }
+    }
+
+    fn choose_directory(&self) -> impl Future<Output = Option<PathBuf>> + 'static {
+        let identifier = self.window_identifier();
+
+        async move {
+            OpenFileRequest::default()
+                .identifier(identifier.await)
+                .modal(true)
+                .directory(true)
+                .send()
+                .await
+                .and_then(|request| request.response())
+                .ok()
+                .and_then(|files| {
+                    files
+                        .uris()
+                        .first()
+                        .and_then(|uri| File::for_uri(uri.as_str()).path())
+                })
         }
     }
 }

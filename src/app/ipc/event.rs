@@ -2,6 +2,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::request::IpcMessageRequest;
+use crate::app::downloads::DownloadInput;
 
 #[derive(Deserialize, Debug)]
 pub enum IpcEventMpv {
@@ -21,7 +22,21 @@ pub enum IpcEventDiscord {
     ClearActivity,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Debug)]
+pub enum IpcEventDownloads {
+    Add(DownloadInput),
+    List,
+    Pause(String),
+    Resume(String),
+    Cancel(String),
+    Delete(String),
+    PlaybackStart(String),
+    PlaybackStop(String),
+    PickDirectory,
+    SetConcurrency(u32),
+}
+
+#[derive(Debug)]
 pub enum IpcEvent {
     Init,
     Ready,
@@ -34,6 +49,7 @@ pub enum IpcEvent {
     MediaMetadata((String, Option<String>, Option<String>)),
     MediaStatus(bool),
     Discord(IpcEventDiscord),
+    Downloads(IpcEventDownloads),
 }
 
 impl TryFrom<&str> for IpcEvent {

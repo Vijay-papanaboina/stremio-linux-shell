@@ -140,6 +140,7 @@ impl ObjectImpl for Video {
                     .param_types([str::static_type(), Variant::static_type()])
                     .build(),
                 Signal::builder("playback-started").build(),
+                Signal::builder("playback-loaded").build(),
                 Signal::builder("playback-ended")
                     .param_types([str::static_type()])
                     .build(),
@@ -178,6 +179,9 @@ impl WidgetImpl for Video {
                                 video.on_event(|event| match event {
                                     Event::StartFile => {
                                         object.emit_by_name::<()>("playback-started", &[]);
+                                    }
+                                    Event::FileLoaded => {
+                                        object.emit_by_name::<()>("playback-loaded", &[]);
                                     }
                                     Event::PropertyChange { name, change, .. } => {
                                         let value = match change {

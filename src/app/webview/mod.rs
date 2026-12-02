@@ -53,6 +53,10 @@ impl WebView {
 
         if let Some(user_content_manager) = widget.webview.user_content_manager() {
             user_content_manager.add_script(&user_script);
+        } else {
+            error!(
+                "WebKit user content manager is unavailable; injected application scripts were skipped"
+            );
         }
     }
 
@@ -77,7 +81,9 @@ impl WebView {
 
         let serialized_message =
             serde_json::to_string(&message).expect("Failed to serialize as JSON string");
-        let script = format!("__postMessage({serialized_message})");
+        let script = format!(
+            "window.dispatchEvent(new CustomEvent('stremio-shell-message', {{ detail: {serialized_message} }}))"
+        );
 
         widget
             .webview

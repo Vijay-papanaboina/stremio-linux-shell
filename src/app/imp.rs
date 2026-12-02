@@ -1,4 +1,8 @@
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+};
 
 use adw::{prelude::*, subclass::prelude::*};
 use gtk::glib::{self, Properties, clone};
@@ -6,11 +10,13 @@ use tracing::error;
 
 use crate::{
     app::{
-        config::URI_SCHEME,
+        config::{APP_ID, URI_SCHEME},
         discord::Discord,
+        downloads::{DownloadManager, DownloadSnapshot},
+        ext::ASHPDExt,
         ipc::{
             self,
-            event::{IpcEvent, IpcEventDiscord, IpcEventMpv},
+            event::{IpcEvent, IpcEventDiscord, IpcEventDownloads, IpcEventMpv},
         },
         mpris::Mpris,
         tray::Tray,
@@ -22,6 +28,14 @@ use crate::{
 };
 
 const PRELOAD_SCRIPT: &str = include_str!("ipc/preload.js");
+const DOWNLOADS_UI_SCRIPT: &str = include_str!("ipc/downloads-ui.js");
+
+#[derive(Default)]
+struct DownloadPlaybackState {
+    active_task_id: Option<String>,
+    pending_task: Option<(String, f64)>,
+    latest_position: f64,
+}
 
 #[derive(Properties, Default)]
 #[properties(wrapper_type = super::Application)]
@@ -74,12 +88,45 @@ impl ApplicationImpl for Application {
         let mpris = Mpris::default();
         let discord = Discord::new();
 
+        let settings = gtk::gio::Settings::new(APP_ID);
+        let configured_location = settings.string("download-location");
+        let configured_concurrency = settings.int("download-concurrency").clamp(1, 8) as usize;
+        let configured_location =
+            (!configured_location.is_empty()).then(|| PathBuf::from(configured_location.as_str()));
+        let state_file = dirs::data_dir()
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/share"))
+            .join("stremio")
+            .join("downloads.json");
+        let downloads = match DownloadManager::new(state_file.clone(), configured_location) {
+            Ok(downloads) => {
+                downloads.set_max_concurrent_downloads(configured_concurrency);
+                downloads.recover();
+                Some(downloads)
+            }
+            Err(error) => {
+                error!(%error, "Persistent downloads could not be initialized");
+                match DownloadManager::new(state_file, None) {
+                    Ok(downloads) => {
+                        downloads.set_max_concurrent_downloads(configured_concurrency);
+                        downloads.recover();
+                        Some(downloads)
+                    }
+                    Err(error) => {
+                        error!(%error, "Default downloads could not be initialized");
+                        None
+                    }
+                }
+            }
+        };
+        let download_playback = Rc::new(RefCell::new(DownloadPlaybackState::default()));
+
         let startup_url = self.startup_url.borrow();
         let dev_mode = self.dev_mode.get();
 
         let webview = WebView::default();
-        webview.load_uri(&startup_url);
         webview.inject_script(PRELOAD_SCRIPT);
+        webview.inject_script(DOWNLOADS_UI_SCRIPT);
+        webview.load_uri(&startup_url);
         webview.dev_mode(dev_mode);
 
         let window = Window::new(&app);
@@ -87,14 +134,61 @@ impl ApplicationImpl for Application {
         window.set_underlay(&video);
         window.set_overlay(&webview);
 
+        let playback_state = download_playback.clone();
+        let downloads_for_load = downloads.clone();
+        video.connect_playback_loaded(clone!(
+            #[weak]
+            video,
+            move || {
+                let pending = playback_state.borrow_mut().pending_task.take();
+                if let Some((task_id, position)) = pending {
+                    {
+                        let mut playback = playback_state.borrow_mut();
+                        playback.active_task_id = Some(task_id.clone());
+                        playback.latest_position = position;
+                    }
+                    if position > 0.0 {
+                        video.set_mpv_property("time-pos".into(), serde_json::json!(position));
+                    }
+                    video.observe_mpv_property("time-pos".into());
+                    video.observe_mpv_property("pause".into());
+                    if let Some(downloads) = downloads_for_load.as_ref() {
+                        downloads.record_playback_position(&task_id, position, false);
+                    }
+                }
+            }
+        ));
+
+        let playback_state = download_playback.clone();
+        let downloads_for_start = downloads.clone();
         video.connect_playback_started(clone!(
             #[weak]
             mpris,
+            #[weak]
+            video,
             move || {
+                let active_playback = {
+                    let mut playback = playback_state.borrow_mut();
+                    let task_id = playback.active_task_id.take();
+                    let position = playback.latest_position;
+                    playback.latest_position = 0.0;
+                    task_id.map(|task_id| (task_id, position))
+                };
+                if let (Some(downloads), Some((task_id, position))) =
+                    (downloads_for_start.as_ref(), active_playback)
+                {
+                    downloads.record_playback_position(&task_id, position, true);
+                }
+                if playback_state.borrow().pending_task.is_some() {
+                    video.observe_mpv_property("time-pos".into());
+                    video.observe_mpv_property("pause".into());
+                }
                 mpris.start();
             }
         ));
 
+        let playback_state = download_playback.clone();
+        let downloads_for_end = downloads.clone();
         video.connect_playback_ended(clone!(
             #[weak]
             window,
@@ -106,6 +200,21 @@ impl ApplicationImpl for Application {
                 mpris.stop();
                 window.enable_idling();
 
+                let (task_id, position) = {
+                    let mut playback = playback_state.borrow_mut();
+                    let task_id = playback.active_task_id.take();
+                    let position = if reason == "eof" {
+                        0.0
+                    } else {
+                        playback.latest_position
+                    };
+                    playback.latest_position = 0.0;
+                    (task_id, position)
+                };
+                if let (Some(downloads), Some(task_id)) = (downloads_for_end.as_ref(), task_id) {
+                    downloads.record_playback_position(&task_id, position, true);
+                }
+
                 let error = (reason == "error").then(|| "Stream failed to load".to_string());
                 let message = ipc::create_response(IpcEvent::Mpv(IpcEventMpv::Ended((
                     reason.to_string(),
@@ -115,10 +224,44 @@ impl ApplicationImpl for Application {
             }
         ));
 
+        let playback_state = download_playback.clone();
+        let downloads_for_position = downloads.clone();
         video.connect_mpv_property_change(clone!(
             #[weak]
             webview,
             move |name, value| {
+                match name {
+                    "time-pos" => {
+                        if let Some(position) = value
+                            .as_f64()
+                            .filter(|position| position.is_finite() && *position >= 0.0)
+                        {
+                            let task_id = {
+                                let mut playback = playback_state.borrow_mut();
+                                playback.latest_position = position;
+                                playback.active_task_id.clone()
+                            };
+                            if let (Some(downloads), Some(task_id)) =
+                                (downloads_for_position.as_ref(), task_id)
+                            {
+                                downloads.record_playback_position(&task_id, position, false);
+                            }
+                        }
+                    }
+                    "pause" if value.as_bool() == Some(true) => {
+                        let (task_id, position) = {
+                            let playback = playback_state.borrow();
+                            (playback.active_task_id.clone(), playback.latest_position)
+                        };
+                        if let (Some(downloads), Some(task_id)) =
+                            (downloads_for_position.as_ref(), task_id)
+                        {
+                            downloads.record_playback_position(&task_id, position, true);
+                        }
+                    }
+                    _ => {}
+                }
+
                 let message = ipc::create_response(IpcEvent::Mpv(IpcEventMpv::Change((
                     name.to_string(),
                     value,
@@ -142,8 +285,11 @@ impl ApplicationImpl for Application {
                 if let Ok(event) = ipc::parse_request(message) {
                     match event {
                         IpcEvent::Init => {
-                            let message = ipc::create_response(IpcEvent::Init);
+                            let message = ipc::create_init_response(downloads.is_some());
                             webview.send(&message);
+                            if let Some(downloads) = &downloads {
+                                send_download_snapshot(&webview, downloads.snapshot());
+                            }
                         }
                         IpcEvent::Ready => {
                             if let Some(ref uri) = *deeplink.borrow() {
@@ -199,6 +345,128 @@ impl ApplicationImpl for Application {
                             IpcEventMpv::Set((name, value)) => video.set_mpv_property(name, value),
                             _ => {}
                         },
+                        IpcEvent::Downloads(event) => {
+                            if let Some(downloads) = downloads.as_ref() {
+                                match event {
+                                    IpcEventDownloads::Add(input) => match downloads.add(input) {
+                                        Ok(_) => {
+                                            send_download_snapshot(&webview, downloads.snapshot())
+                                        }
+                                        Err(error) => {
+                                            send_download_error(&webview, &format!("{error:#}"))
+                                        }
+                                    },
+                                    IpcEventDownloads::List => {
+                                        send_download_snapshot(&webview, downloads.snapshot());
+                                    }
+                                    IpcEventDownloads::Pause(id) => {
+                                        downloads.pause(&id);
+                                        send_download_snapshot(&webview, downloads.snapshot());
+                                    }
+                                    IpcEventDownloads::Resume(id) => {
+                                        downloads.resume(&id);
+                                        send_download_snapshot(&webview, downloads.snapshot());
+                                    }
+                                    IpcEventDownloads::Cancel(id)
+                                    | IpcEventDownloads::Delete(id) => {
+                                        downloads.delete(&id);
+                                        send_download_snapshot(&webview, downloads.snapshot());
+                                    }
+                                    IpcEventDownloads::PlaybackStart(id) => {
+                                        if let Some(position) = downloads.playback_position(&id) {
+                                            download_playback.borrow_mut().pending_task =
+                                                Some((id, position));
+                                        } else {
+                                            send_download_error(
+                                                &webview,
+                                                "The completed download is unavailable",
+                                            );
+                                        }
+                                    }
+                                    IpcEventDownloads::PlaybackStop(id) => {
+                                        let active_playback = {
+                                            let mut playback = download_playback.borrow_mut();
+                                            let matches_active =
+                                                playback.active_task_id.as_deref() == Some(&id);
+                                            let matches_pending = playback
+                                                .pending_task
+                                                .as_ref()
+                                                .is_some_and(|(pending_id, _)| pending_id == &id);
+                                            if matches_active || matches_pending {
+                                                let active_task_id = playback.active_task_id.take();
+                                                let position = playback.latest_position;
+                                                playback.pending_task = None;
+                                                playback.latest_position = 0.0;
+                                                active_task_id.map(|task_id| (task_id, position))
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some((task_id, position)) = active_playback {
+                                            downloads
+                                                .record_playback_position(&task_id, position, true);
+                                        }
+                                    }
+                                    IpcEventDownloads::PickDirectory => {
+                                        let chooser = window.imp().choose_directory();
+                                        let downloads = downloads.clone();
+                                        let webview = webview.clone();
+                                        spawn_local!(async move {
+                                            if let Some(path) = chooser.await {
+                                                match downloads.set_location(&path) {
+                                                    Ok(selected_path) => {
+                                                        let selected_path =
+                                                            selected_path.to_string_lossy();
+                                                        let settings =
+                                                            gtk::gio::Settings::new(APP_ID);
+                                                        if let Err(error) = settings.set_string(
+                                                            "download-location",
+                                                            &selected_path,
+                                                        ) {
+                                                            send_download_error(
+                                                                &webview,
+                                                                &error.to_string(),
+                                                            );
+                                                        } else {
+                                                            send_download_snapshot(
+                                                                &webview,
+                                                                downloads.snapshot(),
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(error) => send_download_error(
+                                                        &webview,
+                                                        &format!("{error:#}"),
+                                                    ),
+                                                }
+                                            }
+                                        });
+                                    }
+                                    IpcEventDownloads::SetConcurrency(value) => {
+                                        let settings = gtk::gio::Settings::new(APP_ID);
+                                        match settings.set_int("download-concurrency", value as i32)
+                                        {
+                                            Ok(()) => {
+                                                downloads
+                                                    .set_max_concurrent_downloads(value as usize);
+                                                send_download_snapshot(
+                                                    &webview,
+                                                    downloads.snapshot(),
+                                                );
+                                            }
+                                            Err(error) => {
+                                                send_download_error(&webview, &error.to_string())
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                send_download_error(
+                                    &webview,
+                                    "Downloads are unavailable on this device",
+                                );
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -317,6 +585,17 @@ impl ApplicationImpl for Application {
 
         self.parent_shutdown();
     }
+}
+
+fn send_download_snapshot(webview: &WebView, snapshot: DownloadSnapshot) {
+    webview.send(&ipc::create_signal("downloads-updated", snapshot));
+}
+
+fn send_download_error(webview: &WebView, message: &str) {
+    webview.send(&ipc::create_signal(
+        "downloads-error",
+        serde_json::json!({ "message": message }),
+    ));
 }
 
 impl GtkApplicationImpl for Application {}

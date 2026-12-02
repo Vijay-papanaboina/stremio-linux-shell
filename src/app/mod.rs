@@ -1,6 +1,7 @@
 mod config;
 mod dialogs;
 mod discord;
+pub mod downloads;
 mod ext;
 mod imp;
 mod ipc;

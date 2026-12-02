@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::app::ipc::event::IpcEventDiscord;
+use crate::app::ipc::event::{IpcEventDiscord, IpcEventDownloads};
 
 use super::event::{IpcEvent, IpcEventMpv};
 
@@ -43,6 +43,12 @@ pub struct IpcMessageRequestDiscordSetActivity {
     image: Option<String>,
 }
 
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcMessageRequestDownloadsConcurrency {
+    max_concurrent_downloads: u32,
+}
+
 impl TryFrom<IpcMessageRequest> for IpcEvent {
     type Error = String;
 
@@ -58,6 +64,46 @@ impl TryFrom<IpcMessageRequest> for IpcEvent {
 
                     match data {
                         Some(data) => match name {
+                            "downloads-add" => {
+                                let input = serde_json::from_value(data)
+                                    .map_err(|_| "Invalid downloads-add object")?;
+                                Ok(IpcEvent::Downloads(IpcEventDownloads::Add(input)))
+                            }
+                            "downloads-list" => Ok(IpcEvent::Downloads(IpcEventDownloads::List)),
+                            "downloads-pause" => Ok(IpcEvent::Downloads(IpcEventDownloads::Pause(
+                                download_id(data)?,
+                            ))),
+                            "downloads-resume" => Ok(IpcEvent::Downloads(
+                                IpcEventDownloads::Resume(download_id(data)?),
+                            )),
+                            "downloads-cancel" => Ok(IpcEvent::Downloads(
+                                IpcEventDownloads::Cancel(download_id(data)?),
+                            )),
+                            "downloads-delete" => Ok(IpcEvent::Downloads(
+                                IpcEventDownloads::Delete(download_id(data)?),
+                            )),
+                            "downloads-playback-start" => Ok(IpcEvent::Downloads(
+                                IpcEventDownloads::PlaybackStart(download_id(data)?),
+                            )),
+                            "downloads-playback-stop" => Ok(IpcEvent::Downloads(
+                                IpcEventDownloads::PlaybackStop(download_id(data)?),
+                            )),
+                            "downloads-pick-directory" => {
+                                Ok(IpcEvent::Downloads(IpcEventDownloads::PickDirectory))
+                            }
+                            "downloads-set-concurrency" => {
+                                let request: IpcMessageRequestDownloadsConcurrency =
+                                    serde_json::from_value(data)
+                                        .map_err(|_| "Invalid downloads concurrency object")?;
+                                if !(1..=8).contains(&request.max_concurrent_downloads) {
+                                    return Err(
+                                        "Downloads concurrency must be between 1 and 8".into()
+                                    );
+                                }
+                                Ok(IpcEvent::Downloads(IpcEventDownloads::SetConcurrency(
+                                    request.max_concurrent_downloads,
+                                )))
+                            }
                             "win-set-visibility" => {
                                 let data: IpcMessageRequestWinSetVisilibty =
                                     serde_json::from_value(data)
@@ -145,6 +191,10 @@ impl TryFrom<IpcMessageRequest> for IpcEvent {
                             method => Err(format!("Invalid method: {method}")),
                         },
                         None => match name {
+                            "downloads-list" => Ok(IpcEvent::Downloads(IpcEventDownloads::List)),
+                            "downloads-pick-directory" => {
+                                Ok(IpcEvent::Downloads(IpcEventDownloads::PickDirectory))
+                            }
                             "app-ready" => Ok(IpcEvent::Ready),
                             "quit" => Ok(IpcEvent::Quit),
                             method => Err(format!("Invalid method: {method}")),
@@ -156,4 +206,12 @@ impl TryFrom<IpcMessageRequest> for IpcEvent {
             r#type => Err(format!("Invalid type: {}", r#type)),
         }
     }
+}
+
+fn download_id(data: Value) -> Result<String, String> {
+    data.get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Invalid download id".into())
 }

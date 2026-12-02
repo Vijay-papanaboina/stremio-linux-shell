@@ -67,6 +67,16 @@ impl Video {
         );
     }
 
+    pub fn connect_playback_loaded<T: Fn() + 'static>(&self, callback: T) {
+        self.connect_closure(
+            "playback-loaded",
+            false,
+            closure_local!(move |_: Video| {
+                callback();
+            }),
+        );
+    }
+
     pub fn connect_playback_ended<T: Fn(&str) + 'static>(&self, callback: T) {
         self.connect_closure(
             "playback-ended",

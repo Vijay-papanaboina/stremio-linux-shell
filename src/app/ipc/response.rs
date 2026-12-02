@@ -8,6 +8,35 @@ use super::{
     event::{IpcEvent, IpcEventMpv},
 };
 
+pub fn create_init_response(downloads_supported: bool) -> String {
+    serde_json::to_string(&IpcMessageResponse::init(downloads_supported))
+        .expect("Failed to convert init IpcMessage to string")
+}
+
+impl IpcMessageResponse {
+    fn init(downloads_supported: bool) -> Self {
+        IpcMessageResponse {
+            id: 0,
+            r#type: 3,
+            object: TRANSPORT_NAME.to_owned(),
+            args: None,
+            data: Some(json!({
+                "transport": {
+                    "properties": [
+                        [],
+                        ["", "shellVersion", "", VERSION],
+                        ["", "nativeAssSubtitles", "", "true"],
+                        ["", "nativeInterfaceScale", "", "true"],
+                        ["", "downloadsSupported", "", downloads_supported.to_string()]
+                    ],
+                    "signals": [],
+                    "methods": [["onEvent"]]
+                }
+            })),
+        }
+    }
+}
+
 #[derive(Serialize, Debug)]
 pub struct IpcMessageResponse {
     id: u64,
@@ -24,19 +53,7 @@ impl TryFrom<IpcEvent> for IpcMessageResponse {
 
     fn try_from(value: IpcEvent) -> Result<Self, Self::Error> {
         match value {
-            IpcEvent::Init => Ok(IpcMessageResponse {
-                id: 0,
-                r#type: 3,
-                object: TRANSPORT_NAME.to_owned(),
-                args: None,
-                data: Some(json!({
-                    "transport": {
-                        "properties": [[], ["", "shellVersion", "", VERSION], ["", "nativeAssSubtitles", "", "true"], ["", "nativeInterfaceScale", "", "true"]],
-                        "signals": [],
-                        "methods": [["onEvent"]]
-                    }
-                })),
-            }),
+            IpcEvent::Init => Ok(IpcMessageResponse::init(true)),
             IpcEvent::Fullscreen(state) => Ok(IpcMessageResponse {
                 id: 1,
                 r#type: 1,
